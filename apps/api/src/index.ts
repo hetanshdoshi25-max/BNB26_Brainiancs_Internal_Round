@@ -6,6 +6,7 @@ import cookieParser from "cookie-parser";
 import bcrypt from "bcryptjs";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import type { Server } from "node:http";
 import path from "node:path";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
@@ -37,7 +38,12 @@ function clientIp(req: Request) { return req.ip || req.socket.remoteAddress || "
 
 // Per-account token buckets: [capacity, refill one token every N ms]. Seat picking is
 // generous because a winner may try several seats that others grab first.
-const ACCOUNT_BUDGETS: Record<string, [number, number]> = { join: [3, 60_000], seat: [30, 2_000] };
+const ACCOUNT_BUDGETS: Record<string, [number, number]> = {
+  join: [3, 60_000],
+  seat: [30, 2_000],
+  // Same defaults as the old fallback ([12, 10_000]); overridable so load tests can exceed it.
+  confirm: [Number(process.env.CONFIRM_ACCOUNT_CAPACITY ?? 12), 10_000],
+};
 
 async function budgetOr429(req: Request, res: Response, action: string, accountId?: string) {
   const [accountCapacity, accountRefillMs] = ACCOUNT_BUDGETS[action] ?? [12, 10_000];
@@ -215,6 +221,21 @@ async function shareDrop(tx: Prisma.TransactionClient, dropId: string) {
   await tx.$queryRaw`SELECT id FROM "Drop" WHERE id = ${dropId} FOR SHARE`;
 }
 
+/**
+ * Row-locks one participant's entry until the transaction ends. Everything that can change an
+ * entry's status or seat (confirm, seat selection) takes this lock first, so one person's
+ * requests run strictly one after another and each reads what the previous one committed.
+ * Returns the entry id, or null when the participant has no entry in this drop.
+ *
+ * Lock order is always Drop (shared) -> Entry (exclusive) -> Seat rows, in every route, so the
+ * locks can never form a cycle. Read the entry AFTER calling this: under READ COMMITTED the next
+ * statement then sees whatever the previous lock holder committed.
+ */
+async function lockEntry(tx: Prisma.TransactionClient, dropId: string, userId: string) {
+  const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "Entry" WHERE "dropId" = ${dropId} AND "userId" = ${userId} FOR UPDATE`;
+  return rows[0]?.id ?? null;
+}
+
 async function closeDrop(dropId: string) {
   return prisma.$transaction(async (tx) => {
     // Read committed (set below) matters here: under serializable the snapshot is taken at this
@@ -356,33 +377,86 @@ app.get("/api/organizer/drops/:dropId/entries", requireUser, requireOrganizer, a
   res.json({ entries, page, pages: Math.ceil(total / take), total });
 }));
 
+// Confirming is idempotent by state (an already CONFIRMED entry is simply returned again), and a
+// client may also send an Idempotency-Key so a retry replays the stored response (same
+// ticketCode, 200 OK) without touching the database or the rate limiter.
+const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9_.:-]{8,128}$/;
+const IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60;
+
+async function readReplay(key: string) {
+  try { return await redis.get(key); } catch (error) { console.error("Idempotency lookup failed", error); return null; }
+}
+async function storeReplay(key: string, body: string) {
+  try {
+    await redis.set(key, body);
+    await redis.expire(key, IDEMPOTENCY_TTL_SECONDS);
+  } catch (error) { console.error("Idempotency store failed", error); }
+}
+
+const confirmFailure = (code: 404 | 409, error: string, expired = false) => ({ ok: false as const, code, error, expired });
+
 app.post("/api/drops/:dropId/confirm", requireUser, asyncRoute(async (req, res) => {
-  if (!(await budgetOr429(req, res, "confirm", req.user!.id))) return;
+  const { dropId } = req.params;
+  const userId = req.user!.id;
+
+  // Keys are scoped to the user and the drop, so one account can never replay another's ticket.
+  let replayKey: string | null = null;
+  const idempotencyKey = req.get("Idempotency-Key");
+  if (idempotencyKey !== undefined) {
+    if (!IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
+      return res.status(400).json({ error: "Idempotency-Key must be 8-128 characters: letters, digits, '_', '.', ':' or '-'." });
+    }
+    replayKey = `idem:confirm:${userId}:${dropId}:${idempotencyKey}`;
+    const replay = await readReplay(replayKey);
+    if (replay) {
+      res.setHeader("Idempotent-Replayed", "true");
+      return res.status(200).type("application/json").send(replay);
+    }
+  }
+
+  if (!(await budgetOr429(req, res, "confirm", userId))) return;
   const result = await prisma.$transaction(async (tx) => {
-      // Shared locks allow crowd joins to run concurrently. The draw's exclusive
-      // lock waits until in-flight joins finish before it freezes the eligible list.
-      await shareDrop(tx, req.params.dropId);
-    const entry = await tx.entry.findUnique({ where: { dropId_userId: { dropId: req.params.dropId, userId: req.user!.id } } });
-    if (!entry) return { code: 404 as const, error: "Join the entry window before checking for a ticket." };
-    if (entry.status === "CONFIRMED") return { entry };
-    if (entry.status !== "RESERVED") return { code: 409 as const, error: entry.status === "WAITLISTED" ? "You are on the waitlist. Check back for a reservation." : "There is no active reservation to confirm." };
-    if (!entry.reservationExpiresAt || entry.reservationExpiresAt <= new Date()) {
-      await tx.entry.update({ where: { id: entry.id }, data: { status: "EXPIRED", reservationExpiresAt: null } });
+    // Shared drop lock: crowd joins still run concurrently, while the draw and promoteWaitlist
+    // (exclusive) wait for us. Then the entry lock: this person's other requests (a double click,
+    // a seat change) queue here, so the status, expiry and seat checks below cannot go stale.
+    await shareDrop(tx, dropId);
+    const entryId = await lockEntry(tx, dropId, userId);
+    if (!entryId) return confirmFailure(404, "Join the entry window before checking for a ticket.");
+    const entry = await tx.entry.findUniqueOrThrow({ where: { id: entryId } });
+    if (entry.status === "CONFIRMED") return { ok: true as const, entry };
+    if (entry.status !== "RESERVED") return confirmFailure(409, entry.status === "WAITLISTED" ? "You are on the waitlist. Check back for a reservation." : "There is no active reservation to confirm.");
+
+    const now = new Date();
+    if (!entry.reservationExpiresAt || entry.reservationExpiresAt <= now) {
+      await tx.entry.updateMany({ where: { id: entry.id, status: "RESERVED" }, data: { status: "EXPIRED", reservationExpiresAt: null } });
       await tx.seat.updateMany({ where: { entryId: entry.id }, data: { entryId: null } });
-      return { code: 409 as const, error: "This reservation expired. The next eligible waitlisted entry will be promoted." };
+      return confirmFailure(409, "This reservation expired. The next eligible waitlisted entry will be promoted.", true);
     }
     const drop = await tx.drop.findUnique({ where: { id: entry.dropId }, select: { seatMap: true } });
     if (drop?.seatMap && !(await tx.seat.findUnique({ where: { entryId: entry.id }, select: { id: true } }))) {
-      return { code: 409 as const, error: "Pick your seat before confirming." };
+      return confirmFailure(409, "Pick your seat before confirming.");
     }
-    const confirmed = await tx.entry.update({ where: { id: entry.id }, data: { status: "CONFIRMED", confirmedAt: new Date(), ticketCode: `FD-${randomUUID().toUpperCase()}` } });
-    return { entry: confirmed };
+
+    // Conditional update: the ticket can only ever move RESERVED -> CONFIRMED once, and a
+    // ticketCode is never overwritten. (With the entry lock held this always matches; it is the
+    // database-level guarantee should that lock ever be dropped by a refactor.)
+    const claimed = await tx.entry.updateMany({
+      where: { id: entry.id, status: "RESERVED", reservationExpiresAt: { gt: now } },
+      data: { status: "CONFIRMED", confirmedAt: now, ticketCode: `FD-${randomUUID().toUpperCase()}` },
     });
-  if ("error" in result) {
-    if (result.code === 409) void promoteWaitlist(req.params.dropId).catch((error) => console.error("Waitlist promotion failed", error));
-    return res.status(result.code ?? 409).json({ error: result.error });
+    const latest = await tx.entry.findUniqueOrThrow({ where: { id: entry.id } });
+    if (claimed.count === 1 || latest.status === "CONFIRMED") return { ok: true as const, entry: latest };
+    return confirmFailure(409, "Your reservation changed while confirming. Please refresh and try again.");
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+
+  if (!result.ok) {
+    // Only an expiry we just recorded frees a seat for the waitlist (the worker also runs every 2s).
+    if (result.expired) void promoteWaitlist(dropId).catch((error) => console.error("Waitlist promotion failed", error));
+    return res.status(result.code).json({ error: result.error });
   }
-  return res.json({ entry: result.entry });
+  const payload = { entry: result.entry };
+  if (replayKey) await storeReplay(replayKey, JSON.stringify(payload));
+  return res.json(payload);
 }));
 
 app.get("/api/organizer/overview", requireUser, requireOrganizer, asyncRoute(async (_req, res) => {
@@ -412,9 +486,15 @@ app.post("/api/drops/:dropId/seats/:label", requireUser, asyncRoute(async (req, 
   if (!/^[A-Z]{1,3}\d{1,3}$/.test(label)) return res.status(400).json({ error: "Unknown seat." });
   try {
     const result = await prisma.$transaction(async (tx) => {
+      // Same lock order as confirm: Drop (shared) -> Entry (exclusive) -> Seat. The shared drop lock
+      // keeps promoteWaitlist and closeDrop (exclusive) out until we commit, so a hold cannot be
+      // expired between the check below and the seat being attached to it (an orphan seat). The
+      // entry lock queues this person's own requests (confirm, another seat pick) behind each other.
+      await shareDrop(tx, req.params.dropId);
       const drop = await tx.drop.findUnique({ where: { id: req.params.dropId }, select: { seatMap: true } });
       if (!drop?.seatMap) return { code: 409 as const, error: "This drop doesn’t use seat selection." };
-      const entry = await tx.entry.findUnique({ where: { dropId_userId: { dropId: req.params.dropId, userId: req.user!.id } } });
+      const entryId = await lockEntry(tx, req.params.dropId, req.user!.id);
+      const entry = entryId ? await tx.entry.findUnique({ where: { id: entryId } }) : null;
       if (!entry || entry.status !== "RESERVED" || !entry.reservationExpiresAt || entry.reservationExpiresAt <= new Date()) {
         return { code: 409 as const, error: entry?.status === "CONFIRMED" ? "Your ticket is already confirmed." : "Only entries with an active seat reservation can pick a seat." };
       }
@@ -515,16 +595,23 @@ async function maintainReservations() {
   }
 }
 
-const server = app.listen(port, () => {
-  console.log(`Fair Drop API listening on http://localhost:${port}`);
-  void maintainReservations();
-  setInterval(() => void maintainReservations(), 2000).unref();
-});
+// Tests import `app` and drive it themselves (NODE_ENV=test), so importing this module
+// neither listens on a port nor starts the background worker.
+export { app, promoteWaitlist };
 
-async function shutdown() {
-  server.close();
-  await Promise.all([prisma.$disconnect(), (await import("./redis")).redis.quit()]);
-  process.exit(0);
+let server: Server | undefined;
+if (appEnv !== "test") {
+  server = app.listen(port, () => {
+    console.log(`Fair Drop API listening on http://localhost:${port}`);
+    void maintainReservations();
+    setInterval(() => void maintainReservations(), 2000).unref();
+  });
+
+  const shutdown = async () => {
+    server?.close();
+    await Promise.all([prisma.$disconnect(), (await import("./redis")).redis.quit()]);
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
 }
-process.on("SIGINT", () => void shutdown());
-process.on("SIGTERM", () => void shutdown());

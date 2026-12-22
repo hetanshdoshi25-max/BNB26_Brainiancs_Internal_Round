@@ -17,7 +17,8 @@
     "db:generate": "npm --workspace @fair-drop/api run db:generate",
     "db:migrate": "npm --workspace @fair-drop/api run db:migrate",
     "db:seed": "npm --workspace @fair-drop/api run db:seed",
-    "start": "npm --workspace @fair-drop/api run start"
+    "start": "npm --workspace @fair-drop/api run start",
+    "test:concurrency": "npm --workspace @fair-drop/api run test:concurrency"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"
