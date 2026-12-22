@@ -10,7 +10,8 @@
     "db:migrate": "node scripts/prisma.cjs migrate dev --schema prisma/schema.prisma --name init",
     "db:seed": "tsx prisma/seed.ts",
     "load:accounts": "tsx scripts/seed-load-users.ts",
-    "db:deploy": "node scripts/prisma.cjs migrate deploy --schema prisma/schema.prisma"
+    "db:deploy": "node scripts/prisma.cjs migrate deploy --schema prisma/schema.prisma",
+    "test:concurrency": "tsx --test tests/concurrency.test.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.3.1",
